@@ -88,7 +88,7 @@ public final class JdbcRepository extends AbstractPersistentRepository {
     private static final String INSERT_STEP_EXECUTION = "insert-step-execution";
     private static final String UPDATE_STEP_EXECUTION = "update-step-execution";
     private static final String UPDATE_STEP_EXECUTION_IF_NOT_STOPPING = "update-step-execution-if-not-stopping";
-    private static final String UPDATE_STEP_EXECUTION_AND_JOB_EXECUTION_LASTUPDATETIME = "update-step-execution-and-job-execution-lastupdatetime";
+    private static final String UPDATE_JOB_EXECUTION_LASTUPDATETIME = "update-job-execution-lastupdatetime";
     private static final String STOP_STEP_EXECUTION = "stop-step-execution";
 
     private static final String FIND_ORIGINAL_STEP_EXECUTION = "find-original-step-execution";
@@ -710,17 +710,31 @@ public final class JdbcRepository extends AbstractPersistentRepository {
         updateStepExecution0(stepExecution, sqls.getProperty(UPDATE_STEP_EXECUTION));
     }
 
+    /**
+     * {@inheritDoc}
+     * 
+     * @return 1 if the execution data was saved; 0 if the saved copy of the step or partition execution is
+     * already {@code STOPPING}, in which case nothing is written.
+     */
     @Override
     public int savePersistentDataIfNotStopping(final JobExecution jobExecution, final AbstractStepExecution stepOrPartitionExecution) {
+        //bind the same timestamp to the database row and to the in-memory job execution, so the two agree
+        final long lastUpdatedTime = System.currentTimeMillis();
+        final int savedCount;
         if (stepOrPartitionExecution instanceof StepExecutionImpl) {
             //stepExecution is for the main step, and should map to the STEP_EXECUTION table
-            return updateStepAndJobExecution0(stepOrPartitionExecution,
-                    sqls.getProperty(UPDATE_STEP_EXECUTION_AND_JOB_EXECUTION_LASTUPDATETIME),
-                    jobExecution.getExecutionId());
+            savedCount = updateStepExecution0(stepOrPartitionExecution, sqls.getProperty(UPDATE_STEP_EXECUTION_IF_NOT_STOPPING));
         } else {
             //stepExecutionId is for a partition execution, and should map to the PARTITION_EXECUTION table
-            return updatePartitionExecution((PartitionExecutionImpl) stepOrPartitionExecution, sqls.getProperty(UPDATE_PARTITION_EXECUTION_IF_NOT_STOPPING));
+            savedCount = updatePartitionExecution((PartitionExecutionImpl) stepOrPartitionExecution, sqls.getProperty(UPDATE_PARTITION_EXECUTION_IF_NOT_STOPPING));
         }
+
+        //a savedCount of 0 means the execution is already STOPPING and nothing was persisted
+        if (savedCount > 0) {
+            updateJobExecutionLastUpdatedTime(jobExecution.getExecutionId(), lastUpdatedTime, stepOrPartitionExecution);
+            touchLastUpdatedTime(jobExecution, lastUpdatedTime);
+        }
+        return savedCount;
     }
 
     @Override
@@ -905,62 +919,34 @@ public final class JdbcRepository extends AbstractPersistentRepository {
     }
 
     /**
-     * Updates the step execution and the parent job execution's {@code LASTUPDATEDTIME} in a single database
-     * connection.
+     * Updates the {@code LASTUPDATEDTIME} of a job execution after one of its step or partition executions
+     * saved a checkpoint.
+     * <p>
+     * The update is monotonic: the row is only written when the stored {@code LASTUPDATEDTIME} is null or older
+     * than {@code lastUpdatedTime}.
      *
-     * @param stepExecution   the step execution to persist
-     * @param combinedSql     the two-statement SQL value loaded from the SQL properties file
-     * @param jobExecutionId  the ID of the enclosing job execution
-     * @return the number of rows affected by the step execution UPDATE (0 when the step is STOPPING)
+     * @param jobExecutionId            the id of the job execution to refresh
+     * @param lastUpdatedTime           the time to record, in milliseconds since the epoch
+     * @param stepOrPartitionExecution  the execution whose checkpoint triggered this refresh, used for reporting
      */
-    private int updateStepAndJobExecution0(final StepExecution stepExecution,
-                                           final String combinedSql,
-                                           final long jobExecutionId) {
-        // The properties value is two SQL statements separated by "; " — split on the semicolon.
-        final String[] sqls = combinedSql.split(";\\s*", 2);
-        final String stepSql = sqls[0].trim();
-        final String jobSql  = sqls[1].trim();
-
+    private void updateJobExecutionLastUpdatedTime(final long jobExecutionId,
+                                                   final long lastUpdatedTime,
+                                                   final AbstractStepExecution stepOrPartitionExecution) {
+        final String updateSql = sqls.getProperty(UPDATE_JOB_EXECUTION_LASTUPDATETIME);
         final Connection connection = getConnection();
-        final StepExecutionImpl stepExecutionImpl = (StepExecutionImpl) stepExecution;
-        PreparedStatement stepStmt = null;
-        PreparedStatement jobStmt  = null;
-
+        PreparedStatement preparedStatement = null;
         try {
-            stepStmt = connection.prepareStatement(stepSql);
-            stepStmt.setTimestamp(1,  createTimestamp(stepExecution.getEndTime()));
-            stepStmt.setString(2,     stepExecution.getBatchStatus().name());
-            stepStmt.setString(3,     stepExecution.getExitStatus());
-            stepStmt.setString(4,     TableColumns.formatException(stepExecutionImpl.getException()));
-            stepStmt.setBytes(5,      stepExecutionImpl.getPersistentUserDataSerialized());
-            stepStmt.setLong(6,       stepExecutionImpl.getStepMetrics().get(Metric.MetricType.READ_COUNT));
-            stepStmt.setLong(7,       stepExecutionImpl.getStepMetrics().get(Metric.MetricType.WRITE_COUNT));
-            stepStmt.setLong(8,       stepExecutionImpl.getStepMetrics().get(Metric.MetricType.COMMIT_COUNT));
-            stepStmt.setLong(9,       stepExecutionImpl.getStepMetrics().get(Metric.MetricType.ROLLBACK_COUNT));
-            stepStmt.setLong(10,      stepExecutionImpl.getStepMetrics().get(Metric.MetricType.READ_SKIP_COUNT));
-            stepStmt.setLong(11,      stepExecutionImpl.getStepMetrics().get(Metric.MetricType.PROCESS_SKIP_COUNT));
-            stepStmt.setLong(12,      stepExecutionImpl.getStepMetrics().get(Metric.MetricType.FILTER_COUNT));
-            stepStmt.setLong(13,      stepExecutionImpl.getStepMetrics().get(Metric.MetricType.WRITE_SKIP_COUNT));
-            stepStmt.setBytes(14,     stepExecutionImpl.getReaderCheckpointInfoSerialized());
-            stepStmt.setBytes(15,     stepExecutionImpl.getWriterCheckpointInfoSerialized());
-            stepStmt.setLong(16,      stepExecution.getStepExecutionId());
-
-            final int savedCount = stepStmt.executeUpdate();
-
-            // Only update LASTUPDATEDTIME when the step row was actually written.
-            // If savedCount == 0 the step was in STOPPING state and nothing was persisted.
-            if (savedCount > 0) {
-                jobStmt = connection.prepareStatement(jobSql);
-                jobStmt.setLong(1, jobExecutionId);
-                jobStmt.executeUpdate();
-            }
-
-            return savedCount;
-
+            final Timestamp timestamp = new Timestamp(lastUpdatedTime);
+            preparedStatement = connection.prepareStatement(updateSql);
+            preparedStatement.setTimestamp(1, timestamp);
+            preparedStatement.setLong(2, jobExecutionId);
+            preparedStatement.setTimestamp(3, timestamp);
+            preparedStatement.executeUpdate();
         } catch (final Exception e) {
-            throw BatchMessages.MESSAGES.failToRunQuery(e, combinedSql);
+            throw BatchMessages.MESSAGES.failToUpdateJobExecutionLastUpdatedTime(e, jobExecutionId,
+                    stepOrPartitionExecution.getStepName(), stepOrPartitionExecution.getStepExecutionId());
         } finally {
-            close(connection, stepStmt, jobStmt, null);
+            close(connection, preparedStatement, null, null);
         }
     }
 

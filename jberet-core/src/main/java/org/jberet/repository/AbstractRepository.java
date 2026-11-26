@@ -113,9 +113,34 @@ public abstract class AbstractRepository implements JobRepository {
         // Does nothing as the serialized data is stored in serialized form and is immutable
     }
 
+    /**
+     * {@inheritDoc}
+     * <p>
+     * Save checkpoint data and update the job execution's {@code lastUpdatedTime} for better observability into long running jobs. 
+     * Subclasses that persist the checkpoint must advance it with {@link #touchLastUpdatedTime(JobExecution, long)} only if the write 
+     * succeeds, passing the timestamp they stored for in-memory value and the persisted value agreement.
+     */
     @Override
     public int savePersistentDataIfNotStopping(final JobExecution jobExecution, final AbstractStepExecution stepOrPartitionExecution) {
+        touchLastUpdatedTime(jobExecution, System.currentTimeMillis());
         return 1;
+    }
+
+    /**
+     * Advance the {@code lastUpdatedTime} of {@code jobExecution} to {@code timestamp}, unless it is already at
+     * or past it. Job executions that are not a {@link JobExecutionImpl} (which the API permits, but the runtime
+     * never produces) are silently ignored.
+     *
+     * @param jobExecution the job execution to touch; may be {@code null}
+     * @param timestamp    the time to advance to, in milliseconds since the epoch
+     * @return the resulting {@code lastUpdatedTime}, or {@code timestamp} when there was nothing to touch
+     * @see JobExecutionImpl#touchLastUpdatedTime(long)
+     */
+    protected static long touchLastUpdatedTime(final JobExecution jobExecution, final long timestamp) {
+        if (jobExecution instanceof JobExecutionImpl) {
+            return ((JobExecutionImpl) jobExecution).touchLastUpdatedTime(timestamp);
+        }
+        return timestamp;
     }
 
     @Override

@@ -17,6 +17,7 @@ import jakarta.batch.runtime.BatchStatus;
 import org.jberet.job.model.Job;
 import org.jberet.runtime.JobExecutionImpl;
 import org.jberet.runtime.JobInstanceImpl;
+import org.jberet.runtime.PartitionExecutionImpl;
 import org.jberet.runtime.StepExecutionImpl;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
@@ -136,6 +137,61 @@ public class InfinispanRepositoryCheckpointTest {
         assertNotNull(saved, "the step execution must be present in the STEP_EXECUTION cache");
         assertEquals("checkpoint-data", saved.getPersistentUserData(),
                 "the checkpoint's persistent user data must have been written to the cache");
+    }
+
+    /**
+     * Verifies that a checkpoint of a partition execution updates the enclosing job execution's
+     * {@code lastUpdatedTime} as well.
+     */
+    @ParameterizedTest(name = "{0}")
+    @MethodSource("repositories")
+    void updatesJobExecutionLastUpdatedTimeOnPartitionCheckpoint(final String name,
+                                                                 final InfinispanRepository repository)
+            throws Exception {
+        final JobExecutionImpl jobExecution = startJobExecution(repository);
+        final StepExecutionImpl stepExecution = startStepExecution(repository, jobExecution);
+
+        final PartitionExecutionImpl partitionExecution = new PartitionExecutionImpl(stepExecution);
+        partitionExecution.setPartitionId(0);
+        partitionExecution.setBatchStatus(BatchStatus.STARTED);
+        repository.addPartitionExecution(stepExecution, partitionExecution);
+
+        //an initial checkpoint on the main step, so the comparison below is against a known, non-null value
+        assertEquals(1, repository.savePersistentDataIfNotStopping(jobExecution, stepExecution));
+        final Date afterStepCheckpoint = lastUpdatedTimeOf(repository, jobExecution);
+        assertNotNull(afterStepCheckpoint);
+
+        Thread.sleep(5L);
+        final int savedCount = repository.savePersistentDataIfNotStopping(jobExecution, partitionExecution);
+
+        assertEquals(1, savedCount,
+                "savePersistentDataIfNotStopping should report 1 row saved for a STARTED partition");
+        final Date afterPartitionCheckpoint = lastUpdatedTimeOf(repository, jobExecution);
+        assertNotNull(afterPartitionCheckpoint);
+        assertTrue(afterPartitionCheckpoint.getTime() > afterStepCheckpoint.getTime(),
+                "a partition checkpoint must refresh lastUpdatedTime (" + afterPartitionCheckpoint.getTime() +
+                        ") past the value left by the preceding step checkpoint (" +
+                        afterStepCheckpoint.getTime() + ")");
+    }
+
+    @ParameterizedTest(name = "{0}")
+    @MethodSource("repositories")
+    void doesNotMoveLastUpdatedTimeBackwards(final String name, final InfinispanRepository repository) {
+        final JobExecutionImpl jobExecution = startJobExecution(repository);
+        final StepExecutionImpl stepExecution = startStepExecution(repository, jobExecution);
+
+        assertEquals(1, repository.savePersistentDataIfNotStopping(jobExecution, stepExecution));
+
+        //stand in for a writer whose timestamp was taken earlier but landed later
+        final long future = System.currentTimeMillis() + 60_000L;
+        jobExecution.setLastUpdatedTime(future);
+
+        assertEquals(1, repository.savePersistentDataIfNotStopping(jobExecution, stepExecution));
+
+        assertEquals(future, lastUpdatedTimeOf(repository, jobExecution).getTime(),
+                "a checkpoint with an older timestamp must not move lastUpdatedTime backwards");
+        assertEquals(future, jobExecution.getLastUpdatedTime().getTime(),
+                "the in-memory lastUpdatedTime must not move backwards either");
     }
 
     /**

@@ -18,6 +18,10 @@ import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Properties;
+import java.util.concurrent.locks.Lock;
+import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.Consumer;
+import java.util.function.Supplier;
 import java.util.stream.Collectors;
 
 import jakarta.batch.runtime.BatchStatus;
@@ -29,10 +33,13 @@ import jakarta.transaction.TransactionManager;
 import org.infinispan.Cache;
 import org.infinispan.CacheStream;
 import org.infinispan.configuration.cache.Configuration;
+import org.infinispan.configuration.cache.TransactionConfiguration;
 import org.infinispan.configuration.parsing.ConfigurationBuilderHolder;
 import org.infinispan.context.Flag;
 import org.infinispan.manager.DefaultCacheManager;
 import org.infinispan.manager.EmbeddedCacheManager;
+import org.infinispan.transaction.LockingMode;
+import org.infinispan.transaction.TransactionMode;
 import org.infinispan.util.function.SerializableBiFunction;
 import org.jberet._private.BatchLogger;
 import org.jberet._private.BatchMessages;
@@ -47,6 +54,22 @@ import org.jberet.spi.PropertyKey;
 public final class InfinispanRepository extends AbstractRepository {
     private static final String DEFAULT_INFINISPAN_XML = "infinispan.xml";
 
+    /**
+     * Number of locks that {@link #checkpointLock(long)} hands out, keyed by job execution id. A fixed set of
+     * stripes keeps the memory bounded, and job executions that happen to share a stripe only serialize their
+     * checkpoints with each other, which costs nothing beyond a little contention.
+     */
+    private static final int CHECKPOINT_LOCK_STRIPES = 16;
+
+    /**
+     * Serializes the checkpoint writes of a given job execution within this JVM, so that the cache entries and
+     * the in-memory {@link JobExecutionImpl} are updated as one unit even when the step thread and the threads
+     * of a partitioned step check point at the same time.
+     *
+     * @see #runAtomically(Lock, Supplier, Consumer)
+     */
+    private final Lock[] checkpointLocks = newCheckpointLocks();
+
     private Cache<String, Long> sequenceCache;
     private Cache<Long, JobInstanceImpl> jobInstanceCache;
     private Cache<Long, JobExecutionImpl> jobExecutionCache;
@@ -58,7 +81,7 @@ public final class InfinispanRepository extends AbstractRepository {
      * {@code null} when those caches are not transactional (or are not backed by the same transaction manager).
      * It is used to make the checkpoint update of the step execution and of the enclosing job execution atomic.
      *
-     * @see #runAtomically(Runnable)
+     * @see #runAtomically(Lock, Supplier, Consumer)
      */
     private TransactionManager transactionManager;
 
@@ -219,9 +242,9 @@ public final class InfinispanRepository extends AbstractRepository {
 
     /**
      * {@inheritDoc}
-     * 
+     *
      * @return 1 if the execution data was saved; 0 if the saved copy of the step or partition execution is
-     *         already {@code STOPPING}, in which case nothing is written
+     * already {@code STOPPING}, in which case nothing is written.
      */
     @Override
     public int savePersistentDataIfNotStopping(final JobExecution jobExecution,
@@ -229,32 +252,64 @@ public final class InfinispanRepository extends AbstractRepository {
         //super.savePersistentData() serialize persistent data and checkpoint info to avoid further modification
         super.savePersistentData(jobExecution, stepOrPartitionExecution);
 
+        final long jobExecutionId = jobExecution.getExecutionId();
+        final JobExecutionImpl jobExecutionImpl = resolveJobExecution(jobExecution);
+        //bind the same timestamp to the cached copy and to the in-memory job execution, so the two agree
+        final long lastUpdatedTime = System.currentTimeMillis();
+
+        return runAtomically(checkpointLock(jobExecutionId),
+                () -> writeCheckpoint(jobExecutionId, jobExecutionImpl, stepOrPartitionExecution, lastUpdatedTime),
+                savedCount -> {
+                    //advance the job execution the caller holds, which is not necessarily the cached copy,
+                    //and only once the writes have been committed
+                    if (savedCount > 0) {
+                        touchLastUpdatedTime(jobExecution, lastUpdatedTime);
+                    }
+                });
+    }
+
+    /**
+     * Writes a checkpoint of {@code stepOrPartitionExecution} and the refreshed job execution to the caches.
+     * Always called from {@link #runAtomically(Lock, Supplier, Consumer)}, so it runs under the job execution's
+     * checkpoint lock and, when the caches are transactional, inside a transaction.
+     *
+     * @param jobExecutionId           the id of the enclosing job execution
+     * @param jobExecutionImpl         the job execution to refresh and re-cache, or {@code null} if unknown
+     * @param stepOrPartitionExecution the step or partition execution to save
+     * @param lastUpdatedTime          the time to record on the job execution, in milliseconds since the epoch
+     * @return 1 if the execution data was saved, 0 if the saved copy is already {@code STOPPING}
+     */
+    private int writeCheckpoint(final long jobExecutionId,
+                                final JobExecutionImpl jobExecutionImpl,
+                                final AbstractStepExecution stepOrPartitionExecution,
+                                final long lastUpdatedTime) {
         if (stepOrPartitionExecution instanceof StepExecutionImpl) {
             //stepExecution is for the main step, and should map to the STEP_EXECUTION cache
             final StepExecutionImpl stepExecution = (StepExecutionImpl) stepOrPartitionExecution;
-            final StepExecutionImpl saved = stepExecutionCache.get(stepExecution.getStepExecutionId());
-            if (isStopping(saved)) {
+            final long stepExecutionId = stepExecution.getStepExecutionId();
+            lockKeys(jobExecutionId, stepExecutionCache, stepExecutionId);
+            if (isStopping(stepExecutionCache.get(stepExecutionId))) {
                 return 0;
             }
-            final JobExecutionImpl jobExecutionImpl = resolveJobExecution(jobExecution);
-            runAtomically(() -> {
-                stepExecutionCache.put(stepExecution.getStepExecutionId(), stepExecution);
-                if (jobExecutionImpl != null) {
-                    jobExecutionImpl.setLastUpdatedTime(System.currentTimeMillis());
-                    jobExecutionCache.put(jobExecutionImpl.getExecutionId(), jobExecutionImpl);
-                }
-            });
-            return 1;
+            stepExecutionCache.put(stepExecutionId, stepExecution);
+        } else {
+            //stepOrPartitionExecution is a partition execution, and should map to the PARTITION_EXECUTION cache
+            final PartitionExecutionImpl partitionExecution = (PartitionExecutionImpl) stepOrPartitionExecution;
+            final String partitionExecutionId = concatPartitionExecutionId(
+                    partitionExecution.getStepExecutionId(), partitionExecution.getPartitionId());
+            lockKeys(jobExecutionId, partitionExecutionCache, partitionExecutionId);
+            if (isStopping(partitionExecutionCache.get(partitionExecutionId))) {
+                return 0;
+            }
+            partitionExecutionCache.put(partitionExecutionId, partitionExecution);
         }
 
-        //stepOrPartitionExecution is a partition execution, and should map to the PARTITION_EXECUTION cache
-        final PartitionExecutionImpl partitionExecution = (PartitionExecutionImpl) stepOrPartitionExecution;
-        final String partitionExecutionId =
-                concatPartitionExecutionId(partitionExecution.getStepExecutionId(), partitionExecution.getPartitionId());
-        if (isStopping(partitionExecutionCache.get(partitionExecutionId))) {
-            return 0;
+        if (jobExecutionImpl != null) {
+            //the cached value has to carry the new timestamp already, because a cache that marshals its
+            //entries stores a copy rather than this very instance
+            jobExecutionImpl.touchLastUpdatedTime(lastUpdatedTime);
+            jobExecutionCache.put(jobExecutionId, jobExecutionImpl);
         }
-        partitionExecutionCache.put(partitionExecutionId, partitionExecution);
         return 1;
     }
 
@@ -430,27 +485,51 @@ public final class InfinispanRepository extends AbstractRepository {
     }
 
     /**
-     * Runs {@code updates} inside a single JTA transaction when the step execution cache and the job execution
-     * cache share a {@link TransactionManager}; otherwise runs it directly.
-     * If this repository is already running inside a transaction, {@code updates} simply joins it and the caller
-     * decides when to commit.
+     * Applies {@code cacheWrites} as one indivisible update, then hands its result to {@code afterCommit}.
+     * <p>
+     * {@code lock} is held for the whole call, which serializes the writers inside this JVM, so that a
+     * read-then-write such as the {@code STOPPING} check cannot interleave with another checkpoint. When the
+     * caches share a {@link TransactionManager}, {@code cacheWrites} additionally runs in a JTA transaction, so
+     * that the entries it touches become visible to other nodes together or not at all; if the repository is
+     * already running inside a transaction, it simply joins it and the caller decides when to commit.
+     * <p>
+     * {@code afterCommit} runs only once the writes are durable, so that the resources held in memory, such as
+     * the {@link JobExecutionImpl} the caller passed in, are never advanced by a checkpoint that was rolled
+     * back.
+     *
+     * @param lock        the lock to hold for the duration of the update
+     * @param cacheWrites the cache writes to apply
+     * @param afterCommit called with the result of {@code cacheWrites} once it has been committed
+     * @param <T>         the result type of the update
+     * @return whatever {@code cacheWrites} returned
      */
-    private void runAtomically(final Runnable updates) {
-        if (transactionManager == null) {
-            updates.run();
-            return;
+    private <T> T runAtomically(final Lock lock, final Supplier<T> cacheWrites, final Consumer<T> afterCommit) {
+        lock.lock();
+        try {
+            final T result = transactionManager == null ? cacheWrites.get() : runInTransaction(cacheWrites);
+            afterCommit.accept(result);
+            return result;
+        } finally {
+            lock.unlock();
         }
+    }
+
+    /**
+     * Runs {@code cacheWrites} in a JTA transaction, starting and committing one when there is none in progress.
+     */
+    private <T> T runInTransaction(final Supplier<T> cacheWrites) {
         boolean startedHere = false;
         try {
             if (transactionManager.getStatus() == Status.STATUS_NO_TRANSACTION) {
                 transactionManager.begin();
                 startedHere = true;
             }
-            updates.run();
+            final T result = cacheWrites.get();
             if (startedHere) {
                 startedHere = false;
                 transactionManager.commit();
             }
+            return result;
         } catch (final Exception e) {
             if (startedHere) {
                 try {
@@ -461,6 +540,53 @@ public final class InfinispanRepository extends AbstractRepository {
             }
             throw BatchMessages.MESSAGES.failToRunQuery(e, "savePersistentDataIfNotStopping");
         }
+    }
+
+    /**
+     * Returns the lock that serializes the checkpoints of {@code jobExecutionId} within this JVM.
+     */
+    private Lock checkpointLock(final long jobExecutionId) {
+        return checkpointLocks[(int) Math.floorMod(jobExecutionId, CHECKPOINT_LOCK_STRIPES)];
+    }
+
+    private static Lock[] newCheckpointLocks() {
+        final Lock[] locks = new Lock[CHECKPOINT_LOCK_STRIPES];
+        for (int i = 0; i < locks.length; i++) {
+            locks[i] = new ReentrantLock();
+        }
+        return locks;
+    }
+
+    /**
+     * Takes out the write locks that the current transaction is about to need, the job execution first and the
+     * step or partition execution second. Acquiring them up front, and always in the same order, keeps a
+     * checkpoint from deadlocking against a concurrent one on another node.
+     * <p>
+     * Does nothing unless the caches are transactional with pessimistic locking, which is the only mode in which
+     * Infinispan lets a key be locked ahead of writing it; with optimistic locking the write itself acquires the
+     * lock at prepare time, and a non-transactional cache locks per operation.
+     *
+     * @param jobExecutionId the key of the job execution entry to be written
+     * @param executionCache the cache holding the step or partition execution entry to be written
+     * @param executionKey   the key of the step or partition execution entry to be written
+     */
+    private <K, V> void lockKeys(final long jobExecutionId, final Cache<K, V> executionCache, final K executionKey) {
+        if (isPessimisticallyLocked(jobExecutionCache)) {
+            jobExecutionCache.getAdvancedCache().lock(jobExecutionId);
+        }
+        if (isPessimisticallyLocked(executionCache)) {
+            executionCache.getAdvancedCache().lock(executionKey);
+        }
+    }
+
+    /**
+     * Tells whether {@code cache} is transactional with pessimistic locking, and therefore supports locking a
+     * key before it is written.
+     */
+    private static boolean isPessimisticallyLocked(final Cache<?, ?> cache) {
+        final TransactionConfiguration transaction = cache.getCacheConfiguration().transaction();
+        return transaction.transactionMode() == TransactionMode.TRANSACTIONAL
+                && transaction.lockingMode() == LockingMode.PESSIMISTIC;
     }
 
     /**
@@ -494,7 +620,8 @@ public final class InfinispanRepository extends AbstractRepository {
 
     /**
      * Returns the transaction manager that checkpoint writes are enlisted with, or {@code null} when the caches
-     * are not transactional. Used by tests to tell the two modes of {@link #runAtomically(Runnable)} apart.
+     * are not transactional. Used by tests to tell the two modes of
+     * {@link #runAtomically(Lock, Supplier, Consumer)} apart.
      */
     TransactionManager getTransactionManager() {
         return transactionManager;

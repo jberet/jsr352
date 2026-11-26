@@ -66,7 +66,7 @@ public final class MongoRepository extends AbstractPersistentRepository {
      * 4.0 reject them. The capability is discovered on first use and remembered, so that a deployment without
      * transaction support is not probed on every checkpoint.
      *
-     * @see #saveStepAndJobExecution(StepExecutionImpl, long)
+     * @see #saveExecutionAndJobExecution(AbstractStepExecution, long, long)
      */
     private volatile boolean transactionsSupported = true;
 
@@ -462,8 +462,8 @@ public final class MongoRepository extends AbstractPersistentRepository {
      * instead of only when the job ends. This mirrors the behaviour of
      * {@link JdbcRepository#savePersistentDataIfNotStopping}.
      * <p>
-     * A partition execution only updates its own document; the enclosing job execution is left alone, since the
-     * partitioned step itself reports the job's progress.
+     * Partition checkpoints refresh it too: while a partitioned step is running, its own thread is only waiting
+     * for the partitions, so the partitions are the only source of progress.
      *
      * @return 1 if the execution data was saved; 0 if the stored step or partition execution is already
      *         {@code STOPPING}, in which case nothing is written
@@ -474,90 +474,108 @@ public final class MongoRepository extends AbstractPersistentRepository {
         //super.savePersistentData() serialize persistent data and checkpoint info to avoid further modification
         super.savePersistentData(jobExecution, stepOrPartitionExecution);
 
-        try {
-            if (stepOrPartitionExecution instanceof StepExecutionImpl) {
-                //stepExecution is for the main step, and should map to the STEP_EXECUTION collection
-                return saveStepAndJobExecution((StepExecutionImpl) stepOrPartitionExecution,
-                        jobExecution.getExecutionId());
-            }
-
-            //stepOrPartitionExecution is a partition execution, and should map to the PARTITION_EXECUTION collection
-            final PartitionExecutionImpl partitionExecution = (PartitionExecutionImpl) stepOrPartitionExecution;
-            final BasicDBObject query = new BasicDBObject(TableColumns.STEPEXECUTIONID, partitionExecution.getStepExecutionId());
-            query.put(TableColumns.PARTITIONEXECUTIONID, partitionExecution.getPartitionId());
-            query.put(TableColumns.BATCHSTATUS, NOT_STOPPING);
-
-            final UpdateResult result = db.getCollection(TableColumns.PARTITION_EXECUTION, DBObject.class)
-                    .updateOne(query, new BasicDBObject("$set", partitionExecutionUpdate(partitionExecution)));
-            return result.getMatchedCount() > 0 ? 1 : 0;
-        } catch (final Exception e) {
-            throw BatchMessages.MESSAGES.failToRunQuery(e, "savePersistentDataIfNotStopping");
+        //bind the same timestamp to the stored document and to the in-memory job execution, so the two agree
+        final long lastUpdatedTime = System.currentTimeMillis();
+        final int savedCount = saveExecutionAndJobExecution(stepOrPartitionExecution,
+                jobExecution.getExecutionId(), lastUpdatedTime);
+        if (savedCount > 0) {
+            touchLastUpdatedTime(jobExecution, lastUpdatedTime);
         }
+        return savedCount;
     }
 
     /**
-     * Saves a step execution checkpoint and refreshes the enclosing job execution's {@code LASTUPDATEDTIME}.
+     * Saves a step or partition execution checkpoint and refreshes the enclosing job execution's
+     * {@code LASTUPDATEDTIME}.
      * <p>
      * Both writes are performed in a single multi-document transaction so that the job execution's
-     * {@code LASTUPDATEDTIME} can never advance without the matching step execution checkpoint having been
-     * saved. Transactions require a replica set or sharded cluster on MongoDB 4.0 or later; against a standalone
-     * server, or a server older than 4.0, the driver rejects the transaction and the two updates are applied
-     * sequentially instead. In that degraded mode the writes are not atomic, which is harmless because
-     * {@code LASTUPDATEDTIME} is progress metadata only, and the step execution is written first so the job
-     * execution never claims progress that was not saved.
+     * {@code LASTUPDATEDTIME} can never advance without the matching checkpoint having been saved. Transactions
+     * require a replica set or sharded cluster on MongoDB 4.0 or later; against a standalone server, or a server
+     * older than 4.0, the driver rejects the transaction and the two updates are applied sequentially instead.
+     * In that degraded mode the writes are not atomic, which is harmless because {@code LASTUPDATEDTIME} is
+     * progress metadata only, and the checkpoint is written first so the job execution never claims progress
+     * that was not saved.
      *
-     * @param stepExecution  the step execution to save
-     * @param jobExecutionId the id of the enclosing job execution
-     * @return 1 if the step execution was saved, 0 if the stored step execution is already {@code STOPPING}
+     * @param stepOrPartitionExecution the step or partition execution to save
+     * @param jobExecutionId           the id of the enclosing job execution
+     * @param lastUpdatedTime          the time to record on the job execution, in milliseconds since the epoch
+     * @return 1 if the checkpoint was saved, 0 if the stored execution is already {@code STOPPING}
      */
-    private int saveStepAndJobExecution(final StepExecutionImpl stepExecution, final long jobExecutionId) {
+    private int saveExecutionAndJobExecution(final AbstractStepExecution stepOrPartitionExecution,
+                                             final long jobExecutionId,
+                                             final long lastUpdatedTime) {
         if (transactionsSupported) {
             try (ClientSession session = mongoClient.startSession()) {
-                return session.withTransaction(() -> updateStepAndJobExecution(session, stepExecution, jobExecutionId));
+                return session.withTransaction(() ->
+                        updateExecutionAndJobExecution(session, stepOrPartitionExecution, jobExecutionId, lastUpdatedTime));
             } catch (final RuntimeException e) {
                 if (!isTransactionUnsupported(e)) {
                     throw e;
                 }
                 //remember that this deployment cannot run transactions, so later checkpoints do not retry
                 transactionsSupported = false;
-                BatchLogger.LOGGER.tracef(e,
+                BatchLogger.LOGGER.debugf(e,
                         "MongoDB deployment does not support transactions; " +
                                 "step execution and job execution checkpoints will be saved non-atomically%n");
             }
         }
-        return updateStepAndJobExecution(null, stepExecution, jobExecutionId);
+        return updateExecutionAndJobExecution(null, stepOrPartitionExecution, jobExecutionId, lastUpdatedTime);
     }
 
     /**
-     * Updates the {@code STEP_EXECUTION} document and, only if that document was not already {@code STOPPING},
-     * the {@code LASTUPDATEDTIME} of the enclosing {@code JOB_EXECUTION} document.
+     * Updates the {@code STEP_EXECUTION} or {@code PARTITION_EXECUTION} document and, only if that document was
+     * not already {@code STOPPING}, the {@code LASTUPDATEDTIME} of the enclosing {@code JOB_EXECUTION} document.
+     * <p>
+     * The job execution update is monotonic: it only matches a document whose {@code LASTUPDATEDTIME} is absent
+     * or older than {@code lastUpdatedTime}. Sibling partitions and the job thread bind their own JVM timestamps
+     * and may reach the server out of order, so an unconditional update could land an older value last.
      *
-     * @param session        the session to run both updates in, or {@code null} to run them without a session
-     * @param stepExecution  the step execution to save
-     * @param jobExecutionId the id of the enclosing job execution
-     * @return 1 if the step execution was saved, 0 if the stored step execution is already {@code STOPPING}
+     * @param session                  the session to run the updates in, or {@code null} to run them without one
+     * @param stepOrPartitionExecution the step or partition execution to save
+     * @param jobExecutionId           the id of the enclosing job execution
+     * @param lastUpdatedTime          the time to record on the job execution, in milliseconds since the epoch
+     * @return 1 if the checkpoint was saved, 0 if the stored execution is already {@code STOPPING}
      */
-    private int updateStepAndJobExecution(final ClientSession session,
-                                          final StepExecutionImpl stepExecution,
-                                          final long jobExecutionId) {
-        final BasicDBObject stepQuery = new BasicDBObject(TableColumns.STEPEXECUTIONID, stepExecution.getStepExecutionId());
-        stepQuery.put(TableColumns.BATCHSTATUS, NOT_STOPPING);
-        final BasicDBObject stepUpdate = new BasicDBObject("$set", stepExecutionUpdate(stepExecution));
+    private int updateExecutionAndJobExecution(final ClientSession session,
+                                               final AbstractStepExecution stepOrPartitionExecution,
+                                               final long jobExecutionId,
+                                               final long lastUpdatedTime) {
+        final String collectionName;
+        final BasicDBObject query;
+        final DBObject update;
+        if (stepOrPartitionExecution instanceof StepExecutionImpl) {
+            //stepExecution is for the main step, and should map to the STEP_EXECUTION collection
+            collectionName = TableColumns.STEP_EXECUTION;
+            query = new BasicDBObject(TableColumns.STEPEXECUTIONID, stepOrPartitionExecution.getStepExecutionId());
+            update = stepExecutionUpdate((StepExecutionImpl) stepOrPartitionExecution);
+        } else {
+            //stepOrPartitionExecution is a partition execution, and maps to the PARTITION_EXECUTION collection
+            final PartitionExecutionImpl partitionExecution = (PartitionExecutionImpl) stepOrPartitionExecution;
+            collectionName = TableColumns.PARTITION_EXECUTION;
+            query = new BasicDBObject(TableColumns.STEPEXECUTIONID, partitionExecution.getStepExecutionId());
+            query.put(TableColumns.PARTITIONEXECUTIONID, partitionExecution.getPartitionId());
+            update = partitionExecutionUpdate(partitionExecution);
+        }
+        query.put(TableColumns.BATCHSTATUS, NOT_STOPPING);
 
-        final MongoCollection<DBObject> stepExecutions = db.getCollection(TableColumns.STEP_EXECUTION, DBObject.class);
-        final UpdateResult stepResult = session == null ?
-                stepExecutions.updateOne(stepQuery, stepUpdate) :
-                stepExecutions.updateOne(session, stepQuery, stepUpdate);
+        final MongoCollection<DBObject> executions = db.getCollection(collectionName, DBObject.class);
+        final BasicDBObject executionUpdate = new BasicDBObject("$set", update);
+        final UpdateResult executionResult = session == null ?
+                executions.updateOne(query, executionUpdate) :
+                executions.updateOne(session, query, executionUpdate);
 
-        //only touch the job execution when the step execution row was actually written;
-        //a matched count of 0 means the step execution is STOPPING and nothing was persisted
-        if (stepResult.getMatchedCount() == 0) {
+        //only touch the job execution when the checkpoint document was actually written;
+        //a matched count of 0 means the execution is STOPPING and nothing was persisted
+        if (executionResult.getMatchedCount() == 0) {
             return 0;
         }
 
+        final Date timestamp = new Date(lastUpdatedTime);
         final BasicDBObject jobQuery = new BasicDBObject(TableColumns.JOBEXECUTIONID, jobExecutionId);
+        //{$not: {$gte: timestamp}} also matches documents where LASTUPDATEDTIME is null or absent
+        jobQuery.put(TableColumns.LASTUPDATEDTIME, new BasicDBObject("$not", new BasicDBObject("$gte", timestamp)));
         final BasicDBObject jobUpdate = new BasicDBObject("$set",
-                new BasicDBObject(TableColumns.LASTUPDATEDTIME, new Date()));
+                new BasicDBObject(TableColumns.LASTUPDATEDTIME, timestamp));
 
         final MongoCollection<DBObject> jobExecutions = db.getCollection(TableColumns.JOB_EXECUTION, DBObject.class);
         if (session == null) {
@@ -571,10 +589,17 @@ public final class MongoRepository extends AbstractPersistentRepository {
     /**
      * Tells whether {@code e} was raised because the connected MongoDB deployment cannot run multi-document
      * transactions, as opposed to a genuine failure of the checkpoint itself.
+     * <p>
+     * Only {@code MongoClientException} itself is matched, not its subclasses: the driver raises the base class
+     * for "Sessions are not supported by ..." and "Transactions are not supported by ...", while subclasses such
+     * as {@code MongoTimeoutException} (server selection during a replica-set failover) and
+     * {@code MongoWaitQueueFullException} report transient conditions that must propagate, since treating one of
+     * them as a missing capability would disable transactions for the lifetime of the JVM.
      */
-    private static boolean isTransactionUnsupported(final Throwable e) {
+    //package-private so that MongoRepositoryTransactionSupportTest can exercise it without a MongoDB server
+    static boolean isTransactionUnsupported(final Throwable e) {
         for (Throwable t = e; t != null; t = t.getCause()) {
-            if (t instanceof MongoClientException) {
+            if (t.getClass() == MongoClientException.class) {
                 //"Sessions are not supported by ..." / "Transactions are not supported by ..."
                 return true;
             }
