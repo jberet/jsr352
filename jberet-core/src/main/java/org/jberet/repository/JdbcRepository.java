@@ -88,6 +88,7 @@ public final class JdbcRepository extends AbstractPersistentRepository {
     private static final String INSERT_STEP_EXECUTION = "insert-step-execution";
     private static final String UPDATE_STEP_EXECUTION = "update-step-execution";
     private static final String UPDATE_STEP_EXECUTION_IF_NOT_STOPPING = "update-step-execution-if-not-stopping";
+    private static final String UPDATE_JOB_EXECUTION_LASTUPDATETIME = "update-job-execution-lastupdatetime";
     private static final String STOP_STEP_EXECUTION = "stop-step-execution";
 
     private static final String FIND_ORIGINAL_STEP_EXECUTION = "find-original-step-execution";
@@ -709,15 +710,31 @@ public final class JdbcRepository extends AbstractPersistentRepository {
         updateStepExecution0(stepExecution, sqls.getProperty(UPDATE_STEP_EXECUTION));
     }
 
+    /**
+     * {@inheritDoc}
+     * 
+     * @return 1 if the execution data was saved; 0 if the saved copy of the step or partition execution is
+     * already {@code STOPPING}, in which case nothing is written.
+     */
     @Override
     public int savePersistentDataIfNotStopping(final JobExecution jobExecution, final AbstractStepExecution stepOrPartitionExecution) {
+        //bind the same timestamp to the database row and to the in-memory job execution, so the two agree
+        final long lastUpdatedTime = System.currentTimeMillis();
+        final int savedCount;
         if (stepOrPartitionExecution instanceof StepExecutionImpl) {
-            //stepExecution is for the main step, and should map to the STEP_EXECUTIOIN table
-            return updateStepExecution0(stepOrPartitionExecution, sqls.getProperty(UPDATE_STEP_EXECUTION_IF_NOT_STOPPING));
+            //stepExecution is for the main step, and should map to the STEP_EXECUTION table
+            savedCount = updateStepExecution0(stepOrPartitionExecution, sqls.getProperty(UPDATE_STEP_EXECUTION_IF_NOT_STOPPING));
         } else {
             //stepExecutionId is for a partition execution, and should map to the PARTITION_EXECUTION table
-            return updatePartitionExecution((PartitionExecutionImpl) stepOrPartitionExecution, sqls.getProperty(UPDATE_PARTITION_EXECUTION_IF_NOT_STOPPING));
+            savedCount = updatePartitionExecution((PartitionExecutionImpl) stepOrPartitionExecution, sqls.getProperty(UPDATE_PARTITION_EXECUTION_IF_NOT_STOPPING));
         }
+
+        //a savedCount of 0 means the execution is already STOPPING and nothing was persisted
+        if (savedCount > 0) {
+            updateJobExecutionLastUpdatedTime(jobExecution.getExecutionId(), lastUpdatedTime, stepOrPartitionExecution);
+            touchLastUpdatedTime(jobExecution, lastUpdatedTime);
+        }
+        return savedCount;
     }
 
     @Override
@@ -896,6 +913,38 @@ public final class JdbcRepository extends AbstractPersistentRepository {
             return preparedStatement.executeUpdate();
         } catch (final Exception e) {
             throw BatchMessages.MESSAGES.failToRunQuery(e, updateSql);
+        } finally {
+            close(connection, preparedStatement, null, null);
+        }
+    }
+
+    /**
+     * Updates the {@code LASTUPDATEDTIME} of a job execution after one of its step or partition executions
+     * saved a checkpoint.
+     * <p>
+     * The update is monotonic: the row is only written when the stored {@code LASTUPDATEDTIME} is null or older
+     * than {@code lastUpdatedTime}.
+     *
+     * @param jobExecutionId            the id of the job execution to refresh
+     * @param lastUpdatedTime           the time to record, in milliseconds since the epoch
+     * @param stepOrPartitionExecution  the execution whose checkpoint triggered this refresh, used for reporting
+     */
+    private void updateJobExecutionLastUpdatedTime(final long jobExecutionId,
+                                                   final long lastUpdatedTime,
+                                                   final AbstractStepExecution stepOrPartitionExecution) {
+        final String updateSql = sqls.getProperty(UPDATE_JOB_EXECUTION_LASTUPDATETIME);
+        final Connection connection = getConnection();
+        PreparedStatement preparedStatement = null;
+        try {
+            final Timestamp timestamp = new Timestamp(lastUpdatedTime);
+            preparedStatement = connection.prepareStatement(updateSql);
+            preparedStatement.setTimestamp(1, timestamp);
+            preparedStatement.setLong(2, jobExecutionId);
+            preparedStatement.setTimestamp(3, timestamp);
+            preparedStatement.executeUpdate();
+        } catch (final Exception e) {
+            throw BatchMessages.MESSAGES.failToUpdateJobExecutionLastUpdatedTime(e, jobExecutionId,
+                    stepOrPartitionExecution.getStepName(), stepOrPartitionExecution.getStepExecutionId());
         } finally {
             close(connection, preparedStatement, null, null);
         }

@@ -21,6 +21,7 @@ import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLongFieldUpdater;
 import jakarta.batch.operations.JobStartException;
 import jakarta.batch.runtime.BatchStatus;
 import jakarta.batch.runtime.JobExecution;
@@ -39,6 +40,16 @@ public final class JobExecutionImpl extends AbstractExecution implements JobExec
      */
     private static final char RESTART_POSITION_USER_SEP = '"';
 
+    /**
+     * Advance {@link #lastUpdatedTime} atomically and monotonically. {@code lastUpdatedTime} is written
+     * from the job or the step thread and, for a partitioned step, from the partition threads. It is
+     * read from any thread that calls {@code JobOperator.getJobExecution(id)}.
+     *
+     * @see #touchLastUpdatedTime(long)
+     */
+    private static final AtomicLongFieldUpdater<JobExecutionImpl> LAST_UPDATED_TIME =
+            AtomicLongFieldUpdater.newUpdater(JobExecutionImpl.class, "lastUpdatedTime");
+
     private long id;
 
     private final JobInstanceImpl jobInstance;
@@ -50,7 +61,7 @@ public final class JobExecutionImpl extends AbstractExecution implements JobExec
     private Properties jobParameters;
 
     protected long createTime;
-    protected long lastUpdatedTime;
+    protected volatile long lastUpdatedTime;
 
     /**
      * Which job-level step, flow, decision or split to restart this job execution, if it were to be restarted.
@@ -143,7 +154,7 @@ public final class JobExecutionImpl extends AbstractExecution implements JobExec
     @Override
     public void setBatchStatus(final BatchStatus batchStatus) {
         super.setBatchStatus(batchStatus);
-        lastUpdatedTime = System.currentTimeMillis();
+        touchLastUpdatedTime();
     }
 
     @Override
@@ -194,7 +205,7 @@ public final class JobExecutionImpl extends AbstractExecution implements JobExec
 
     public void addStepExecution(final StepExecution stepExecution) {
         this.stepExecutions.add(stepExecution);
-        lastUpdatedTime = System.currentTimeMillis();
+        touchLastUpdatedTime();
     }
 
     /**
@@ -320,6 +331,32 @@ public final class JobExecutionImpl extends AbstractExecution implements JobExec
 
     public void setLastUpdatedTime(final long lastUpdatedTime) {
         this.lastUpdatedTime = lastUpdatedTime;
+    }
+
+    /**
+     * Advances {@code lastUpdatedTime} to the current time, unless it is already at or past it.
+     *
+     * @return the resulting {@code lastUpdatedTime}
+     * @see #touchLastUpdatedTime(long)
+     */
+    public long touchLastUpdatedTime() {
+        return touchLastUpdatedTime(System.currentTimeMillis());
+    }
+
+    /**
+     * Advances {@code lastUpdatedTime} to {@code timestamp}, unless it is already at or past it.
+     * <p>
+     * The update is atomic and monotonic, so that concurrent writers (the job thread, the step thread and the
+     * threads of a partitioned step) can never move the recorded progress backwards, no matter in which order
+     * their timestamps are applied. Use this method in preference to
+     * {@link #setLastUpdatedTime(long)}, which overwrites unconditionally and is meant for restoring the value
+     * read back from a job repository.
+     *
+     * @param timestamp the candidate time, in milliseconds since the epoch
+     * @return the resulting {@code lastUpdatedTime}, which is {@code max(previous, timestamp)}
+     */
+    public long touchLastUpdatedTime(final long timestamp) {
+        return LAST_UPDATED_TIME.accumulateAndGet(this, timestamp, Math::max);
     }
 
     public void cleanUp() {

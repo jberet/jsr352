@@ -221,4 +221,8 @@ public interface BatchMessages {
 
     @Message(id = 661, value = "Unable to make %s accessible: %s")
     InaccessibleObjectException unableToMakeFieldorMethodAccessible(String objType, AccessibleObject obj);
+
+    @Message(id = 662, value = "Failed to refresh the last updated time of job execution %d after saving the checkpoint of step %s (step execution id %d). The checkpoint itself was saved.")
+    BatchRuntimeException failToUpdateJobExecutionLastUpdatedTime(@Cause Throwable cause, long jobExecutionId,
+                                                                  String stepName, long stepExecutionId);
 }
